@@ -95,9 +95,12 @@ async function migrate() {
       full_name TEXT NOT NULL,
       position TEXT NOT NULL DEFAULT '',
       department TEXT NOT NULL DEFAULT '',
+      manager_email TEXT NOT NULL DEFAULT '',
       created_at TIMESTAMPTZ DEFAULT now()
     );
   `);
+  // على نشر سابق لهذا العمود — إضافته لو الجدول كان موجوداً قبل هذا التغيير
+  await pool.query(`ALTER TABLE employees ADD COLUMN IF NOT EXISTS manager_email TEXT NOT NULL DEFAULT '';`);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS evaluations (
       id SERIAL PRIMARY KEY,
@@ -258,6 +261,73 @@ async function upsertEvaluation(employeeId, tenantHostname, evalMonth, scores, c
     [employeeId, tenantHostname, evalMonth, scores.quality, scores.productivity, scores.punctuality, scores.teamwork, scores.initiative, overall, comments, evaluatorEmail]
   );
   return overall;
+}
+
+// صلاحية الوصول لموظف: إما مالك المستأجر، أو المدير المباشر المعيَّن له
+// (بالبريد الإلكتروني — المدير المباشر ما يحتاج يكون هو من أنشأ المستأجر).
+function canAccessEmployee(tenant, employee, session) {
+  if (!session) return false;
+  if (tenant.owner_user_id === session.uid) return true;
+  return !!employee.manager_email && employee.manager_email === session.email;
+}
+// الموظفون اللي ما لهم تقييم لشهر معيّن بعد — أساس تنبيه "تقييمات ناقصة"
+async function missingEvaluationsForTenant(tenantHostname, month) {
+  const r = await pool.query(
+    `SELECT emp.id, emp.full_name FROM employees emp
+     WHERE emp.tenant_hostname = $1
+       AND NOT EXISTS (
+         SELECT 1 FROM evaluations e WHERE e.employee_id = emp.id AND to_char(e.eval_month, 'YYYY-MM') = $2
+       )
+     ORDER BY emp.full_name`,
+    [tenantHostname, month]
+  );
+  return r.rows;
+}
+// كل الموظفين اللي مُعيَّن لهم هذا البريد كمدير مباشر، عبر كل المستأجرين،
+// مع آخر تقييم لكل واحد (لصفحة "فريقي").
+async function listManagedEmployees(email) {
+  const r = await pool.query(
+    `SELECT emp.*, t.name AS tenant_name, ev.overall_score, ev.month_label
+     FROM employees emp
+     JOIN tenants t ON t.hostname = emp.tenant_hostname
+     LEFT JOIN LATERAL (
+       SELECT overall_score, to_char(eval_month, 'YYYY-MM') AS month_label
+       FROM evaluations e WHERE e.employee_id = emp.id ORDER BY eval_month DESC LIMIT 1
+     ) ev ON true
+     WHERE emp.manager_email = $1
+     ORDER BY t.name, emp.full_name`,
+    [email]
+  );
+  return r.rows;
+}
+async function setEmployeeManager(tenantHostname, employeeId, managerEmail) {
+  await pool.query(
+    'UPDATE employees SET manager_email = $1 WHERE id = $2 AND tenant_hostname = $3',
+    [managerEmail, employeeId, tenantHostname]
+  );
+}
+// متوسط التقييم الإجمالي لكل موظف / لكل قسم، عبر كل الأشهر — لمقارنة الأداء
+async function compareByEmployee(tenantHostname) {
+  const r = await pool.query(
+    `SELECT emp.full_name AS dim, AVG(e.overall_score)::numeric AS value, COUNT(*) AS n
+     FROM evaluations e JOIN employees emp ON emp.id = e.employee_id
+     WHERE e.tenant_hostname = $1
+     GROUP BY emp.full_name
+     ORDER BY value DESC`,
+    [tenantHostname]
+  );
+  return r.rows;
+}
+async function compareByDepartment(tenantHostname) {
+  const r = await pool.query(
+    `SELECT COALESCE(NULLIF(emp.department, ''), 'غير محدد') AS dim, AVG(e.overall_score)::numeric AS value, COUNT(*) AS n
+     FROM evaluations e JOIN employees emp ON emp.id = e.employee_id
+     WHERE e.tenant_hostname = $1
+     GROUP BY dim
+     ORDER BY value DESC`,
+    [tenantHostname]
+  );
+  return r.rows;
 }
 
 // يبني ملف Excel (xlsx) من صفوف تقييمات مُنضمّة مع بيانات الموظف — يُستخدم
@@ -521,6 +591,33 @@ function criteriaBarSvg(latestEval) {
   </svg>`;
 }
 
+// رسم أعمدة عام لمقارنة قيم (0-5) عبر أبعاد ديناميكية العدد (موظفين أو
+// أقسام) — نفس مبدأ criteriaBarSvg لكن بعدد أعمدة متغيّر وعرض يتمدد معه.
+function comparisonBarSvg(rows, ariaLabel) {
+  const bars = rows.map((r) => ({ dim: String(r.dim), value: Number(r.value) || 0 }));
+  const COLORS = ['#2a78d6', '#eb6834', '#1baf7a', '#a06cd5', '#d6a92a', '#4fb0c6', '#c65b8f', '#7a8f3f'];
+  const n = Math.max(1, bars.length);
+  const W = Math.max(640, n * 64), H = 220, padL = 8, padR = 8, padT = 28, padB = 44;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const gap = 14;
+  const barW = (plotW - gap * (n - 1)) / n;
+  const max = 5;
+  const truncate = (s) => (s.length > 12 ? s.slice(0, 11) + '…' : s);
+  const parts = bars.map((b, i) => {
+    const bh = (b.value / max) * plotH;
+    const bx = padL + i * (barW + gap);
+    const by = padT + plotH - bh;
+    const color = COLORS[i % COLORS.length];
+    return `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(bh, 1).toFixed(1)}" rx="4" fill="${color}"><title>${escapeHtml(b.dim)}: ${b.value.toFixed(2)}</title></rect>
+      <text x="${(bx + barW / 2).toFixed(1)}" y="${(by - 8).toFixed(1)}" font-size="11" fill="#0b0b0b" text-anchor="middle">${b.value.toFixed(2)}</text>
+      <text x="${(bx + barW / 2).toFixed(1)}" y="${(padT + plotH + 18).toFixed(1)}" font-size="11" fill="#52514e" text-anchor="middle">${escapeHtml(truncate(b.dim))}</text>`;
+  }).join('');
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="${escapeHtml(ariaLabel)}">
+    <line x1="${padL}" y1="${(padT + plotH).toFixed(1)}" x2="${W - padR}" y2="${(padT + plotH).toFixed(1)}" stroke="#c3c2b7" stroke-width="1"/>
+    ${parts}
+  </svg>`;
+}
+
 function pageShell(title, bodyHtml) {
   return `<!DOCTYPE html>
 <html lang="ar" dir="rtl"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -545,7 +642,7 @@ function pageShell(title, bodyHtml) {
   code{direction:ltr; display:inline-block; background:#f2f2f4; padding:1px 6px; border-radius:6px; font-size:12px;}
 </style></head>
 <body>
-  <div class="bar"><strong>نسق</strong><span><a href="/">الرئيسية</a><a href="/dashboard">لوحتي</a><a href="/login">دخول</a><a href="/register">تسجيل</a></span></div>
+  <div class="bar"><strong>نسق</strong><span><a href="/">الرئيسية</a><a href="/dashboard">لوحتي</a><a href="/my-team">فريقي</a><a href="/login">دخول</a><a href="/register">تسجيل</a></span></div>
   <div class="wrap">${bodyHtml}</div>
 </body></html>`;
 }
@@ -606,17 +703,21 @@ function loginPageHtml() {
   </script>`);
 }
 
-function dashboardPageHtml(user, tenants) {
-  const rows = tenants.map((t, i) => `
+function dashboardPageHtml(user, tenants, missingCountMap) {
+  const rows = tenants.map((t, i) => {
+    const missing = missingCountMap.get(t.hostname) || 0;
+    return `
     <div class="tcard">
       <div class="trow">
         <code>${escapeHtml(t.hostname)}</code>
         <span>
           <a href="https://${escapeHtml(t.hostname)}" target="_blank">فتح اللوحة العامة ↗</a>
           <a href="/tenants/${encodeURIComponent(t.hostname)}/employees">إدارة الموظفين وتقييم الأداء ↗</a>
+          <a href="/tenants/${encodeURIComponent(t.hostname)}/compare">مقارنة الأداء ↗</a>
         </span>
       </div>
       <div class="sub" style="margin:2px 0 10px">${escapeHtml(t.name)}</div>
+      ${missing > 0 ? `<div class="reminder">⏰ ${missing} موظف ينقصه تقييم شهر ${new Date().toISOString().slice(0, 7)} — <a href="/tenants/${encodeURIComponent(t.hostname)}/employees">أكملي التقييمات</a></div>` : ''}
       <form class="salef" data-host="${escapeHtml(t.hostname)}" style="display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end;">
         <div style="flex:1; min-width:110px;"><label style="margin:0 0 4px">مبلغ (ر.س)</label><input type="number" min="1" step="0.01" class="amount" required></div>
         <div style="flex:1; min-width:110px;"><label style="margin:0 0 4px">الفئة</label><input class="category" placeholder="خدمات استشارية"></div>
@@ -624,7 +725,8 @@ function dashboardPageHtml(user, tenants) {
         <button type="submit" style="margin:0; width:auto; padding:10px 16px;">إضافة عملية بيع</button>
       </form>
       <div class="msg salemsg"></div>
-    </div>`).join('') || '<p class="sub">ما سجّلتِ أي مستأجر بعد.</p>';
+    </div>`;
+  }).join('') || '<p class="sub">ما سجّلتِ أي مستأجر بعد.</p>';
   return pageShell('لوحتي', `
   <div class="card">
     <h1>أهلاً، ${escapeHtml(user.email)}</h1>
@@ -640,7 +742,7 @@ function dashboardPageHtml(user, tenants) {
     <div class="msg" id="msg"></div>
     <div class="foot"><a href="#" id="logout">تسجيل الخروج</a></div>
   </div>
-  <style>.tcard{border:1px solid rgba(11,11,11,.08); border-radius:10px; padding:14px; margin-bottom:12px;} .trow{display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;} .trow a{font-size:12px; color:#286140;}</style>
+  <style>.tcard{border:1px solid rgba(11,11,11,.08); border-radius:10px; padding:14px; margin-bottom:12px;} .trow{display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;} .trow a{font-size:12px; color:#286140;} .reminder{background:#fff6e5; color:#8a5a00; border:1px solid #f0d28a; border-radius:8px; padding:8px 10px; font-size:12px; margin-bottom:10px;} .reminder a{color:#8a5a00; font-weight:700;}</style>
   <script>
     document.getElementById('add').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -735,7 +837,12 @@ function tenantDashboardHtml(hostname, tenant, kpis, trend, byCategory) {
 </body></html>`;
 }
 
-function employeesPageHtml(hostname, tenant, employees, latestMap) {
+function employeesPageHtml(hostname, tenant, employees, latestMap, missing) {
+  const currentMonth = new Date().toISOString().slice(0, 7);
+  const reminder = missing.length > 0 ? `
+    <div class="reminder">⏰ تقييمات ناقصة لشهر ${currentMonth}: ${missing.map((m) =>
+      `<a href="/tenants/${encodeURIComponent(hostname)}/employees/${m.id}">${escapeHtml(m.full_name)}</a>`
+    ).join('، ')}</div>` : '';
   const rows = employees.map((emp) => {
     const latest = latestMap.get(emp.id);
     const badge = latest
@@ -748,24 +855,34 @@ function employeesPageHtml(hostname, tenant, employees, latestMap) {
       </div>
       <div class="sub">${escapeHtml(emp.position || '')}${emp.department ? ' · ' + escapeHtml(emp.department) : ''}</div>
       <div style="margin-top:6px">${badge}</div>
+      <form class="mgrf" data-id="${emp.id}" style="display:flex; gap:8px; align-items:flex-end; margin-top:8px;">
+        <div style="flex:1; min-width:160px;"><label style="margin:0 0 4px">المدير المباشر (بريده الإلكتروني)</label><input type="email" class="mgremail" value="${escapeHtml(emp.manager_email || '')}" placeholder="manager@example.com"></div>
+        <button type="submit" style="margin:0; width:auto; padding:8px 12px;">حفظ</button>
+      </form>
+      <div class="msg mgrmsg"></div>
     </div>`;
   }).join('') || '<p class="sub">ما فيه موظفين مسجَّلين بعد.</p>';
   return pageShell(`موظفو ${tenant.name}`, `
   <div class="card">
     <h1>موظفو ${escapeHtml(tenant.name)}</h1>
-    <p class="sub">أضيفي موظفاً جديداً وقيّمي أداءه شهرياً حسب 5 معايير: ${EVAL_CRITERIA.map((c) => escapeHtml(c.label)).join('، ')}.</p>
-    <p><a href="/api/tenants/${encodeURIComponent(hostname)}/employees/export.xlsx">⬇ تصدير كل التقييمات إلى Excel</a></p>
+    <p class="sub">أضيفي موظفاً جديداً وقيّمي أداءه شهرياً حسب 5 معايير: ${EVAL_CRITERIA.map((c) => escapeHtml(c.label)).join('، ')}. تقدرين كذلك تعيّني مديراً مباشراً لكل موظف يقدر يشوف ملفه ويقيّمه من صفحة <a href="/my-team">فريقي</a> دون الحاجة يملك المستأجر.</p>
+    ${reminder}
+    <p>
+      <a href="/api/tenants/${encodeURIComponent(hostname)}/employees/export.xlsx">⬇ تصدير كل التقييمات إلى Excel</a>
+      · <a href="/tenants/${encodeURIComponent(hostname)}/compare">📊 مقارنة الأداء بين الموظفين والأقسام</a>
+    </p>
     ${rows}
     <form id="addEmp" style="margin-top:14px; border-top:1px solid rgba(11,11,11,.08); padding-top:18px;">
       <label>الاسم الكامل</label><input id="fullName" required>
       <label>المسمى الوظيفي</label><input id="position">
       <label>القسم</label><input id="department">
+      <label>بريد المدير المباشر (اختياري)</label><input id="managerEmail" type="email" placeholder="manager@example.com">
       <button type="submit">إضافة موظف</button>
     </form>
     <div class="msg" id="msg"></div>
     <div class="foot"><a href="/dashboard">رجوع للوحتي</a></div>
   </div>
-  <style>.tcard{border:1px solid rgba(11,11,11,.08); border-radius:10px; padding:14px; margin-bottom:12px;} .trow{display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;} .trow a{font-size:12px; color:#286140;}</style>
+  <style>.tcard{border:1px solid rgba(11,11,11,.08); border-radius:10px; padding:14px; margin-bottom:12px;} .trow{display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;} .trow a{font-size:12px; color:#286140;} .reminder{background:#fff6e5; color:#8a5a00; border:1px solid #f0d28a; border-radius:8px; padding:8px 10px; font-size:12px; margin-bottom:14px;} .reminder a{color:#8a5a00; font-weight:700;}</style>
   <script>
     document.getElementById('addEmp').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -773,6 +890,7 @@ function employeesPageHtml(hostname, tenant, employees, latestMap) {
         full_name: document.getElementById('fullName').value,
         position: document.getElementById('position').value,
         department: document.getElementById('department').value,
+        manager_email: document.getElementById('managerEmail').value,
       };
       const msg = document.getElementById('msg');
       const r = await fetch('/api/tenants/${hostname}/employees', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -780,10 +898,24 @@ function employeesPageHtml(hostname, tenant, employees, latestMap) {
       if (r.ok) { msg.className = 'msg ok'; msg.textContent = 'تمت الإضافة'; setTimeout(() => location.reload(), 700); }
       else { msg.className = 'msg err'; msg.textContent = data.error || 'صار خطأ'; }
     });
+    document.querySelectorAll('.mgrf').forEach((form) => {
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const id = form.dataset.id;
+        const manager_email = form.querySelector('.mgremail').value;
+        const msg = form.parentElement.querySelector('.mgrmsg');
+        const r = await fetch('/api/tenants/${hostname}/employees/' + id + '/manager', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ manager_email })
+        });
+        const data = await r.json();
+        msg.className = 'msg ' + (r.ok ? 'ok' : 'err');
+        msg.textContent = r.ok ? 'تم الحفظ' : (data.error || 'صار خطأ');
+      });
+    });
   </script>`);
 }
 
-function employeeDetailPageHtml(hostname, tenant, employee, evaluations) {
+function employeeDetailPageHtml(hostname, tenant, employee, evaluations, viewerIsOwner) {
   const latest = evaluations[evaluations.length - 1] || null;
   const historyRows = evaluations.slice().reverse().map((e) => `
     <tr>
@@ -801,7 +933,9 @@ function employeeDetailPageHtml(hostname, tenant, employee, evaluations) {
     <p class="sub">${escapeHtml(employee.position || '')}${employee.department ? ' · ' + escapeHtml(employee.department) : ''} — ${escapeHtml(tenant.name)}</p>
     ${latest ? `<div style="margin:10px 0"><b style="font-size:20px">${Number(latest.overall_score).toFixed(2)}</b> <span class="sub">آخر تقييم (${escapeHtml(scoreLabel(Number(latest.overall_score)))} · ${escapeHtml(latest.month_label)})</span></div>` : ''}
     ${evaluations.length > 0 ? `<p><a href="/api/tenants/${encodeURIComponent(hostname)}/employees/${employee.id}/evaluations/export.xlsx">⬇ تصدير سجلّ هذا الموظف إلى Excel</a></p>` : ''}
-    <div class="foot" style="text-align:start;margin-top:0"><a href="/tenants/${encodeURIComponent(hostname)}/employees">رجوع لقائمة الموظفين</a></div>
+    <div class="foot" style="text-align:start;margin-top:0">${viewerIsOwner
+      ? `<a href="/tenants/${encodeURIComponent(hostname)}/employees">رجوع لقائمة الموظفين</a>`
+      : `<a href="/my-team">رجوع لفريقي</a>`}</div>
   </div>
   ${evaluations.length > 0 ? `
   <div class="card">
@@ -843,6 +977,52 @@ function employeeDetailPageHtml(hostname, tenant, employee, evaluations) {
       else { msg.className = 'msg err'; msg.textContent = data.error || 'صار خطأ'; }
     });
   </script>`);
+}
+
+function myTeamPageHtml(session, employees) {
+  const rows = employees.map((emp) => `
+    <div class="tcard">
+      <div class="trow">
+        <strong>${escapeHtml(emp.full_name)}</strong>
+        <a href="/tenants/${encodeURIComponent(emp.tenant_hostname)}/employees/${emp.id}">فتح الملف ↗</a>
+      </div>
+      <div class="sub">${escapeHtml(emp.position || '')}${emp.department ? ' · ' + escapeHtml(emp.department) : ''} — ${escapeHtml(emp.tenant_name)}</div>
+      <div style="margin-top:6px">${emp.overall_score != null
+        ? `<b>${Number(emp.overall_score).toFixed(2)}</b> <span class="sub">(${escapeHtml(scoreLabel(Number(emp.overall_score)))} · ${escapeHtml(emp.month_label)})</span>`
+        : '<span class="sub">لا يوجد تقييم بعد</span>'}</div>
+    </div>`).join('') || '<p class="sub">ما فيه أي موظف مُعيَّنة إدارته المباشرة لك حالياً. اطلبي من صاحب الحساب يضيف بريدك كمدير مباشر للموظف من صفحة إدارة الموظفين.</p>';
+  return pageShell('فريقي', `
+  <div class="card">
+    <h1>فريقي</h1>
+    <p class="sub">الموظفون اللي أنتِ مديرهم المباشر (بحسب بريدك ${escapeHtml(session.email)})، عبر كل المستأجرين. تقدرين تفتحي ملف أي واحد منهم وتقيّمي أداءه الشهري حتى لو ما كان حسابك هو صاحب المستأجر.</p>
+    ${rows}
+    <div class="foot"><a href="/dashboard">رجوع للوحتي</a></div>
+  </div>
+  <style>.tcard{border:1px solid rgba(11,11,11,.08); border-radius:10px; padding:14px; margin-bottom:12px;} .trow{display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;} .trow a{font-size:12px; color:#286140;}</style>`);
+}
+
+function compareByHtml(hostname, tenant, byEmployee, byDepartment) {
+  const CAP = 12;
+  const hasData = byEmployee.length > 0;
+  return pageShell(`مقارنة الأداء · ${tenant.name}`, `
+  <div class="card">
+    <h1>مقارنة الأداء — ${escapeHtml(tenant.name)}</h1>
+    <p class="sub">متوسط التقييم الإجمالي (من 5) لكل موظف ولكل قسم، عبر كل الأشهر المُقيَّمة.</p>
+    <div class="foot" style="text-align:start;margin-top:0"><a href="/tenants/${encodeURIComponent(hostname)}/employees">رجوع لقائمة الموظفين</a></div>
+  </div>
+  ${hasData ? `
+  <div class="card">
+    <h2>متوسط الأداء حسب الموظف</h2>
+    ${byEmployee.length > CAP ? `<p class="sub">أعلى ${CAP} موظف من أصل ${byEmployee.length}</p>` : ''}
+    ${comparisonBarSvg(byEmployee.slice(0, CAP), 'متوسط الأداء حسب الموظف')}
+  </div>
+  <div class="card">
+    <h2>متوسط الأداء حسب القسم</h2>
+    ${comparisonBarSvg(byDepartment, 'متوسط الأداء حسب القسم')}
+  </div>` : `
+  <div class="card">
+    <p class="sub" style="margin:0">ما فيه تقييمات مسجَّلة بعد لهذا المستأجر — المقارنة تظهر بعد إضافة أول تقييم شهري.</p>
+  </div>`}`);
 }
 
 function notProvisionedHtml(hostname) {
@@ -1002,11 +1182,34 @@ const server = http.createServer(async (req, res) => {
       if (!fullName) return sendJson(res, 400, { error: 'اسم الموظف مطلوب' });
       const position = String(data.position || '').trim().slice(0, 120);
       const department = String(data.department || '').trim().slice(0, 120);
+      const managerEmail = String(data.manager_email || '').trim().toLowerCase().slice(0, 200);
       const r = await pool.query(
-        `INSERT INTO employees (tenant_hostname, full_name, position, department) VALUES ($1,$2,$3,$4) RETURNING id`,
-        [targetHost, fullName, position, department]
+        `INSERT INTO employees (tenant_hostname, full_name, position, department, manager_email) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
+        [targetHost, fullName, position, department, managerEmail]
       );
       return sendJson(res, 201, { ok: true, id: r.rows[0].id });
+    }
+
+    // ---- API: تعيين/تحديث بريد المدير المباشر لموظف (يتطلب ملكية المستأجر) ----
+    const managerMatch = url.pathname.match(/^\/api\/tenants\/([a-z0-9.-]+)\/employees\/(\d+)\/manager$/);
+    if (managerMatch && req.method === 'POST') {
+      const session = getSessionFromReq(req);
+      if (!session) return sendJson(res, 401, { error: 'سجّلي دخولك أولاً' });
+      const targetHost = managerMatch[1];
+      const employeeId = Number(managerMatch[2]);
+      const tenant = await findTenantByHost(targetHost);
+      if (!tenant) return sendJson(res, 404, { error: 'المستأجر غير موجود' });
+      if (tenant.owner_user_id !== session.uid) return sendJson(res, 403, { error: 'هذا المستأجر ما هو حسابك' });
+      const employee = await findEmployee(targetHost, employeeId);
+      if (!employee) return sendJson(res, 404, { error: 'الموظف غير موجود' });
+      const data = await readJsonBody(req).catch(() => null);
+      if (!data) return sendJson(res, 400, { error: 'JSON غير صالح' });
+      const managerEmail = String(data.manager_email || '').trim().toLowerCase().slice(0, 200);
+      if (managerEmail && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(managerEmail)) {
+        return sendJson(res, 400, { error: 'بريد إلكتروني غير صالح' });
+      }
+      await setEmployeeManager(targetHost, employeeId, managerEmail);
+      return sendJson(res, 200, { ok: true });
     }
 
     // ---- API: حفظ تقييم شهري لموظف (إنشاء أو تحديث نفس الشهر) ----
@@ -1018,9 +1221,11 @@ const server = http.createServer(async (req, res) => {
       const employeeId = Number(evalMatch[2]);
       const tenant = await findTenantByHost(targetHost);
       if (!tenant) return sendJson(res, 404, { error: 'المستأجر غير موجود' });
-      if (tenant.owner_user_id !== session.uid) return sendJson(res, 403, { error: 'هذا المستأجر ما هو حسابك' });
       const employee = await findEmployee(targetHost, employeeId);
       if (!employee) return sendJson(res, 404, { error: 'الموظف غير موجود' });
+      if (!canAccessEmployee(tenant, employee, session)) {
+        return sendJson(res, 403, { error: 'ما عندك صلاحية تقييم هذا الموظف' });
+      }
       const data = await readJsonBody(req).catch(() => null);
       if (!data) return sendJson(res, 400, { error: 'JSON غير صالح' });
       const month = /^\d{4}-\d{2}$/.test(data.month) ? data.month : new Date().toISOString().slice(0, 7);
@@ -1073,9 +1278,11 @@ const server = http.createServer(async (req, res) => {
       const employeeId = Number(exportEmployeeMatch[2]);
       const tenant = await findTenantByHost(targetHost);
       if (!tenant) return sendJson(res, 404, { error: 'المستأجر غير موجود' });
-      if (tenant.owner_user_id !== session.uid) return sendJson(res, 403, { error: 'هذا المستأجر ما هو حسابك' });
       const employee = await findEmployee(targetHost, employeeId);
       if (!employee) return sendJson(res, 404, { error: 'الموظف غير موجود' });
+      if (!canAccessEmployee(tenant, employee, session)) {
+        return sendJson(res, 403, { error: 'ما عندك صلاحية على هذا الموظف' });
+      }
       const r = await pool.query(
         `SELECT emp.full_name, emp.position, emp.department, to_char(e.eval_month, 'YYYY-MM') AS month_label,
                 e.quality_score, e.productivity_score, e.punctuality_score, e.teamwork_score, e.initiative_score,
@@ -1106,8 +1313,23 @@ const server = http.createServer(async (req, res) => {
       const session = getSessionFromReq(req);
       if (!session) { res.writeHead(302, { Location: '/login' }); return res.end(); }
       const r = await pool.query('SELECT hostname, name FROM tenants WHERE owner_user_id = $1 ORDER BY created_at', [session.uid]);
+      const currentMonth = new Date().toISOString().slice(0, 7);
+      const missingCountMap = new Map();
+      for (const t of r.rows) {
+        const missing = await missingEvaluationsForTenant(t.hostname, currentMonth);
+        missingCountMap.set(t.hostname, missing.length);
+      }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(dashboardPageHtml({ email: session.email }, r.rows));
+      return res.end(dashboardPageHtml({ email: session.email }, r.rows, missingCountMap));
+    }
+
+    // ---- صفحة "فريقي": الموظفون اللي أنا مديرهم المباشر، عبر كل المستأجرين ----
+    if (isAppHost && url.pathname === '/my-team' && req.method === 'GET') {
+      const session = getSessionFromReq(req);
+      if (!session) { res.writeHead(302, { Location: '/login' }); return res.end(); }
+      const employees = await listManagedEmployees(session.email);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(myTeamPageHtml(session, employees));
     }
 
     // ---- صفحة موظفي مستأجر (تقييم الأداء الشهري، يتطلب ملكية المستأجر) ----
@@ -1123,11 +1345,31 @@ const server = http.createServer(async (req, res) => {
       }
       const employees = await listEmployees(targetHost);
       const latestMap = await latestEvaluationsByTenant(targetHost);
+      const currentMonth = new Date().toISOString().slice(0, 7);
+      const missing = await missingEvaluationsForTenant(targetHost, currentMonth);
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(employeesPageHtml(targetHost, tenant, employees, latestMap));
+      return res.end(employeesPageHtml(targetHost, tenant, employees, latestMap, missing));
+    }
+
+    // ---- صفحة مقارنة الأداء بين الموظفين والأقسام (يتطلب ملكية المستأجر) ----
+    const compareMatch = url.pathname.match(/^\/tenants\/([a-z0-9.-]+)\/compare$/);
+    if (isAppHost && compareMatch && req.method === 'GET') {
+      const session = getSessionFromReq(req);
+      if (!session) { res.writeHead(302, { Location: '/login' }); return res.end(); }
+      const targetHost = compareMatch[1];
+      const tenant = await findTenantByHost(targetHost);
+      if (!tenant || tenant.owner_user_id !== session.uid) {
+        res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(notProvisionedHtml(targetHost));
+      }
+      const byEmployee = await compareByEmployee(targetHost);
+      const byDepartment = await compareByDepartment(targetHost);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(compareByHtml(targetHost, tenant, byEmployee, byDepartment));
     }
 
     // ---- صفحة ملف موظف: سجلّ التقييمات + نموذج تقييم شهري جديد ----
+    // (مالك المستأجر يقدر يوصل لأي موظف، والمدير المباشر يقدر يوصل لموظفه فقط)
     const employeeDetailMatch = url.pathname.match(/^\/tenants\/([a-z0-9.-]+)\/employees\/(\d+)$/);
     if (isAppHost && employeeDetailMatch && req.method === 'GET') {
       const session = getSessionFromReq(req);
@@ -1135,18 +1377,18 @@ const server = http.createServer(async (req, res) => {
       const targetHost = employeeDetailMatch[1];
       const employeeId = Number(employeeDetailMatch[2]);
       const tenant = await findTenantByHost(targetHost);
-      if (!tenant || tenant.owner_user_id !== session.uid) {
+      if (!tenant) {
         res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
         return res.end(notProvisionedHtml(targetHost));
       }
       const employee = await findEmployee(targetHost, employeeId);
-      if (!employee) {
+      if (!employee || !canAccessEmployee(tenant, employee, session)) {
         res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
         return res.end(notProvisionedHtml(targetHost));
       }
       const evaluations = await listEvaluations(employeeId);
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(employeeDetailPageHtml(targetHost, tenant, employee, evaluations));
+      return res.end(employeeDetailPageHtml(targetHost, tenant, employee, evaluations, tenant.owner_user_id === session.uid));
     }
 
     // ---- التوجيه الرئيسي حسب اسم النطاق ----
