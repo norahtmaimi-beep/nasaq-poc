@@ -35,6 +35,7 @@ const http = require('http');
 const crypto = require('crypto');
 const { URL } = require('url');
 const { Pool } = require('pg');
+const ExcelJS = require('exceljs');
 
 const PORT = process.env.PORT || 4000;
 const ROOT_DOMAIN = 'nasaq-platform.com';
@@ -220,13 +221,16 @@ async function findEmployee(tenantHostname, id) {
   return r.rows[0] || null;
 }
 async function listEvaluations(employeeId) {
-  const r = await pool.query('SELECT * FROM evaluations WHERE employee_id = $1 ORDER BY eval_month', [employeeId]);
+  const r = await pool.query(
+    `SELECT *, to_char(eval_month, 'YYYY-MM') AS month_label FROM evaluations WHERE employee_id = $1 ORDER BY eval_month`,
+    [employeeId]
+  );
   return r.rows;
 }
 // آخر تقييم لكل موظف بمستأجر معيّن — استعلام واحد بدل استعلام لكل موظف
 async function latestEvaluationsByTenant(tenantHostname) {
   const r = await pool.query(
-    `SELECT DISTINCT ON (employee_id) * FROM evaluations WHERE tenant_hostname = $1 ORDER BY employee_id, eval_month DESC`,
+    `SELECT DISTINCT ON (employee_id) *, to_char(eval_month, 'YYYY-MM') AS month_label FROM evaluations WHERE tenant_hostname = $1 ORDER BY employee_id, eval_month DESC`,
     [tenantHostname]
   );
   const map = new Map();
@@ -254,6 +258,49 @@ async function upsertEvaluation(employeeId, tenantHostname, evalMonth, scores, c
     [employeeId, tenantHostname, evalMonth, scores.quality, scores.productivity, scores.punctuality, scores.teamwork, scores.initiative, overall, comments, evaluatorEmail]
   );
   return overall;
+}
+
+// يبني ملف Excel (xlsx) من صفوف تقييمات مُنضمّة مع بيانات الموظف — يُستخدم
+// لتصدير كل تقييمات مستأجر أو سجلّ موظف واحد بنفس الأعمدة.
+async function evaluationsToWorkbookBuffer(rows) {
+  const wb = new ExcelJS.Workbook();
+  const sheet = wb.addWorksheet('التقييمات', { views: [{ rightToLeft: true, state: 'frozen', ySplit: 1 }] });
+  sheet.columns = [
+    { header: 'اسم الموظف', key: 'full_name', width: 22 },
+    { header: 'المسمى الوظيفي', key: 'position', width: 18 },
+    { header: 'القسم', key: 'department', width: 16 },
+    { header: 'الشهر', key: 'month', width: 10 },
+    { header: 'جودة العمل', key: 'quality', width: 12 },
+    { header: 'الإنتاجية', key: 'productivity', width: 12 },
+    { header: 'الالتزام بالمواعيد', key: 'punctuality', width: 16 },
+    { header: 'العمل الجماعي', key: 'teamwork', width: 14 },
+    { header: 'المبادرة', key: 'initiative', width: 12 },
+    { header: 'التقييم الإجمالي', key: 'overall', width: 14 },
+    { header: 'التصنيف', key: 'label', width: 12 },
+    { header: 'ملاحظات', key: 'comments', width: 32 },
+    { header: 'المُقيِّم', key: 'evaluator', width: 24 },
+  ];
+  for (const row of rows) {
+    sheet.addRow({
+      full_name: row.full_name,
+      position: row.position || '',
+      department: row.department || '',
+      month: row.month_label,
+      quality: row.quality_score,
+      productivity: row.productivity_score,
+      punctuality: row.punctuality_score,
+      teamwork: row.teamwork_score,
+      initiative: row.initiative_score,
+      overall: Number(row.overall_score),
+      label: scoreLabel(Number(row.overall_score)),
+      comments: row.comments || '',
+      evaluator: row.evaluator_email,
+    });
+  }
+  const header = sheet.getRow(1);
+  header.font = { bold: true };
+  header.alignment = { horizontal: 'center', vertical: 'middle' };
+  return wb.xlsx.writeBuffer();
 }
 
 async function findTenantByHost(hostname) {
@@ -437,7 +484,7 @@ function scoreTrendSvg(evaluations) {
   const lastI = n - 1;
   const lastX = x(lastI), lastY = y(values[lastI] || 0);
   const hoverDots = values.map((v, i) =>
-    `<circle cx="${x(i).toFixed(1)}" cy="${y(v).toFixed(1)}" r="9" fill="transparent"><title>${escapeHtml(String(evaluations[i].eval_month).slice(0, 7))}: ${v.toFixed(2)}</title></circle>`
+    `<circle cx="${x(i).toFixed(1)}" cy="${y(v).toFixed(1)}" r="9" fill="transparent"><title>${escapeHtml(evaluations[i].month_label)}: ${v.toFixed(2)}</title></circle>`
   ).join('');
   return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="اتجاه تقييم الأداء الشهري">
     ${gridLines}
@@ -692,7 +739,7 @@ function employeesPageHtml(hostname, tenant, employees, latestMap) {
   const rows = employees.map((emp) => {
     const latest = latestMap.get(emp.id);
     const badge = latest
-      ? `<b>${Number(latest.overall_score).toFixed(2)}</b> <span class="sub">(${escapeHtml(scoreLabel(Number(latest.overall_score)))} · ${escapeHtml(String(latest.eval_month).slice(0, 7))})</span>`
+      ? `<b>${Number(latest.overall_score).toFixed(2)}</b> <span class="sub">(${escapeHtml(scoreLabel(Number(latest.overall_score)))} · ${escapeHtml(latest.month_label)})</span>`
       : '<span class="sub">لا يوجد تقييم بعد</span>';
     return `<div class="tcard">
       <div class="trow">
@@ -707,6 +754,7 @@ function employeesPageHtml(hostname, tenant, employees, latestMap) {
   <div class="card">
     <h1>موظفو ${escapeHtml(tenant.name)}</h1>
     <p class="sub">أضيفي موظفاً جديداً وقيّمي أداءه شهرياً حسب 5 معايير: ${EVAL_CRITERIA.map((c) => escapeHtml(c.label)).join('، ')}.</p>
+    <p><a href="/api/tenants/${encodeURIComponent(hostname)}/employees/export.xlsx">⬇ تصدير كل التقييمات إلى Excel</a></p>
     ${rows}
     <form id="addEmp" style="margin-top:14px; border-top:1px solid rgba(11,11,11,.08); padding-top:18px;">
       <label>الاسم الكامل</label><input id="fullName" required>
@@ -739,7 +787,7 @@ function employeeDetailPageHtml(hostname, tenant, employee, evaluations) {
   const latest = evaluations[evaluations.length - 1] || null;
   const historyRows = evaluations.slice().reverse().map((e) => `
     <tr>
-      <td>${escapeHtml(String(e.eval_month).slice(0, 7))}</td>
+      <td>${escapeHtml(e.month_label)}</td>
       <td>${Number(e.overall_score).toFixed(2)} — ${escapeHtml(scoreLabel(Number(e.overall_score)))}</td>
       <td>${escapeHtml(e.comments || '')}</td>
     </tr>`).join('') || '<tr><td colspan="3" class="sub">لا يوجد تقييمات بعد</td></tr>';
@@ -751,7 +799,8 @@ function employeeDetailPageHtml(hostname, tenant, employee, evaluations) {
   <div class="card">
     <h1>${escapeHtml(employee.full_name)}</h1>
     <p class="sub">${escapeHtml(employee.position || '')}${employee.department ? ' · ' + escapeHtml(employee.department) : ''} — ${escapeHtml(tenant.name)}</p>
-    ${latest ? `<div style="margin:10px 0"><b style="font-size:20px">${Number(latest.overall_score).toFixed(2)}</b> <span class="sub">آخر تقييم (${escapeHtml(scoreLabel(Number(latest.overall_score)))} · ${escapeHtml(String(latest.eval_month).slice(0, 7))})</span></div>` : ''}
+    ${latest ? `<div style="margin:10px 0"><b style="font-size:20px">${Number(latest.overall_score).toFixed(2)}</b> <span class="sub">آخر تقييم (${escapeHtml(scoreLabel(Number(latest.overall_score)))} · ${escapeHtml(latest.month_label)})</span></div>` : ''}
+    ${evaluations.length > 0 ? `<p><a href="/api/tenants/${encodeURIComponent(hostname)}/employees/${employee.id}/evaluations/export.xlsx">⬇ تصدير سجلّ هذا الموظف إلى Excel</a></p>` : ''}
     <div class="foot" style="text-align:start;margin-top:0"><a href="/tenants/${encodeURIComponent(hostname)}/employees">رجوع لقائمة الموظفين</a></div>
   </div>
   ${evaluations.length > 0 ? `
@@ -987,6 +1036,61 @@ const server = http.createServer(async (req, res) => {
       const comments = String(data.comments || '').slice(0, 2000);
       const overall = await upsertEvaluation(employeeId, targetHost, evalMonth, scores, comments, session.email);
       return sendJson(res, 201, { ok: true, overall_score: overall });
+    }
+
+    // ---- API: تصدير كل تقييمات مستأجر (كل الموظفين) إلى Excel ----
+    const exportTenantMatch = url.pathname.match(/^\/api\/tenants\/([a-z0-9.-]+)\/employees\/export\.xlsx$/);
+    if (exportTenantMatch && req.method === 'GET') {
+      const session = getSessionFromReq(req);
+      if (!session) return sendJson(res, 401, { error: 'سجّلي دخولك أولاً' });
+      const targetHost = exportTenantMatch[1];
+      const tenant = await findTenantByHost(targetHost);
+      if (!tenant) return sendJson(res, 404, { error: 'المستأجر غير موجود' });
+      if (tenant.owner_user_id !== session.uid) return sendJson(res, 403, { error: 'هذا المستأجر ما هو حسابك' });
+      const r = await pool.query(
+        `SELECT emp.full_name, emp.position, emp.department, to_char(e.eval_month, 'YYYY-MM') AS month_label,
+                e.quality_score, e.productivity_score, e.punctuality_score, e.teamwork_score, e.initiative_score,
+                e.overall_score, e.comments, e.evaluator_email
+         FROM evaluations e JOIN employees emp ON emp.id = e.employee_id
+         WHERE e.tenant_hostname = $1
+         ORDER BY emp.full_name, e.eval_month`,
+        [targetHost]
+      );
+      const buffer = await evaluationsToWorkbookBuffer(r.rows);
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'Content-Disposition': `attachment; filename="evaluations-${targetHost}.xlsx"`,
+      });
+      return res.end(buffer);
+    }
+
+    // ---- API: تصدير سجلّ تقييمات موظف واحد إلى Excel ----
+    const exportEmployeeMatch = url.pathname.match(/^\/api\/tenants\/([a-z0-9.-]+)\/employees\/(\d+)\/evaluations\/export\.xlsx$/);
+    if (exportEmployeeMatch && req.method === 'GET') {
+      const session = getSessionFromReq(req);
+      if (!session) return sendJson(res, 401, { error: 'سجّلي دخولك أولاً' });
+      const targetHost = exportEmployeeMatch[1];
+      const employeeId = Number(exportEmployeeMatch[2]);
+      const tenant = await findTenantByHost(targetHost);
+      if (!tenant) return sendJson(res, 404, { error: 'المستأجر غير موجود' });
+      if (tenant.owner_user_id !== session.uid) return sendJson(res, 403, { error: 'هذا المستأجر ما هو حسابك' });
+      const employee = await findEmployee(targetHost, employeeId);
+      if (!employee) return sendJson(res, 404, { error: 'الموظف غير موجود' });
+      const r = await pool.query(
+        `SELECT emp.full_name, emp.position, emp.department, to_char(e.eval_month, 'YYYY-MM') AS month_label,
+                e.quality_score, e.productivity_score, e.punctuality_score, e.teamwork_score, e.initiative_score,
+                e.overall_score, e.comments, e.evaluator_email
+         FROM evaluations e JOIN employees emp ON emp.id = e.employee_id
+         WHERE e.employee_id = $1
+         ORDER BY e.eval_month`,
+        [employeeId]
+      );
+      const buffer = await evaluationsToWorkbookBuffer(r.rows);
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'Content-Disposition': `attachment; filename="evaluations-employee-${employeeId}.xlsx"`,
+      });
+      return res.end(buffer);
     }
 
     // ---- صفحات التطبيق (على النطاق الجذر فقط) ----
