@@ -87,6 +87,34 @@ async function migrate() {
       created_at TIMESTAMPTZ DEFAULT now()
     );
   `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS employees (
+      id SERIAL PRIMARY KEY,
+      tenant_hostname TEXT NOT NULL REFERENCES tenants(hostname),
+      full_name TEXT NOT NULL,
+      position TEXT NOT NULL DEFAULT '',
+      department TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ DEFAULT now()
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS evaluations (
+      id SERIAL PRIMARY KEY,
+      employee_id INTEGER NOT NULL REFERENCES employees(id),
+      tenant_hostname TEXT NOT NULL REFERENCES tenants(hostname),
+      eval_month DATE NOT NULL,
+      quality_score INTEGER NOT NULL CHECK (quality_score BETWEEN 1 AND 5),
+      productivity_score INTEGER NOT NULL CHECK (productivity_score BETWEEN 1 AND 5),
+      punctuality_score INTEGER NOT NULL CHECK (punctuality_score BETWEEN 1 AND 5),
+      teamwork_score INTEGER NOT NULL CHECK (teamwork_score BETWEEN 1 AND 5),
+      initiative_score INTEGER NOT NULL CHECK (initiative_score BETWEEN 1 AND 5),
+      overall_score NUMERIC(3,2) NOT NULL,
+      comments TEXT NOT NULL DEFAULT '',
+      evaluator_email TEXT NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT now(),
+      UNIQUE (employee_id, eval_month)
+    );
+  `);
   const seed = [
     ['shorooq.' + ROOT_DOMAIN, 'شركة شروق التجارية', '#286140', '#B58500'],
     ['nova.' + ROOT_DOMAIN, 'Nova Logistics', '#B58500', '#1B365D'],
@@ -164,6 +192,68 @@ async function queryMeasures(tenantHostname, measureKeys, dimensionKey, opts = {
   sql = `SELECT ${measureSql} FROM sales WHERE tenant_hostname = $1`;
   const r = await pool.query(sql, params);
   return r.rows[0];
+}
+
+// ---------------------------------------------------------------------
+// تقييم الموظفين الشهري — معايير التقييم (5 معايير، كل واحد من 1 إلى 5)
+// ---------------------------------------------------------------------
+const EVAL_CRITERIA = [
+  { key: 'quality', label: 'جودة العمل' },
+  { key: 'productivity', label: 'الإنتاجية' },
+  { key: 'punctuality', label: 'الالتزام بالمواعيد' },
+  { key: 'teamwork', label: 'العمل الجماعي' },
+  { key: 'initiative', label: 'المبادرة' },
+];
+function scoreLabel(v) {
+  if (v >= 4.5) return 'ممتاز';
+  if (v >= 3.5) return 'جيد جدًا';
+  if (v >= 2.5) return 'جيد';
+  if (v >= 1.5) return 'مقبول';
+  return 'يحتاج تحسين';
+}
+async function listEmployees(tenantHostname) {
+  const r = await pool.query('SELECT * FROM employees WHERE tenant_hostname = $1 ORDER BY created_at', [tenantHostname]);
+  return r.rows;
+}
+async function findEmployee(tenantHostname, id) {
+  const r = await pool.query('SELECT * FROM employees WHERE id = $1 AND tenant_hostname = $2', [id, tenantHostname]);
+  return r.rows[0] || null;
+}
+async function listEvaluations(employeeId) {
+  const r = await pool.query('SELECT * FROM evaluations WHERE employee_id = $1 ORDER BY eval_month', [employeeId]);
+  return r.rows;
+}
+// آخر تقييم لكل موظف بمستأجر معيّن — استعلام واحد بدل استعلام لكل موظف
+async function latestEvaluationsByTenant(tenantHostname) {
+  const r = await pool.query(
+    `SELECT DISTINCT ON (employee_id) * FROM evaluations WHERE tenant_hostname = $1 ORDER BY employee_id, eval_month DESC`,
+    [tenantHostname]
+  );
+  const map = new Map();
+  for (const row of r.rows) map.set(row.employee_id, row);
+  return map;
+}
+// إضافة تقييم شهر جديد، أو تحديثه لو المُقيِّم عدّل نفس الشهر مرة ثانية
+async function upsertEvaluation(employeeId, tenantHostname, evalMonth, scores, comments, evaluatorEmail) {
+  const overall = Math.round(
+    ((scores.quality + scores.productivity + scores.punctuality + scores.teamwork + scores.initiative) / 5) * 100
+  ) / 100;
+  await pool.query(
+    `INSERT INTO evaluations
+       (employee_id, tenant_hostname, eval_month, quality_score, productivity_score, punctuality_score, teamwork_score, initiative_score, overall_score, comments, evaluator_email)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+     ON CONFLICT (employee_id, eval_month) DO UPDATE SET
+       quality_score = EXCLUDED.quality_score,
+       productivity_score = EXCLUDED.productivity_score,
+       punctuality_score = EXCLUDED.punctuality_score,
+       teamwork_score = EXCLUDED.teamwork_score,
+       initiative_score = EXCLUDED.initiative_score,
+       overall_score = EXCLUDED.overall_score,
+       comments = EXCLUDED.comments,
+       evaluator_email = EXCLUDED.evaluator_email`,
+    [employeeId, tenantHostname, evalMonth, scores.quality, scores.productivity, scores.punctuality, scores.teamwork, scores.initiative, overall, comments, evaluatorEmail]
+  );
+  return overall;
 }
 
 async function findTenantByHost(hostname) {
@@ -329,6 +419,61 @@ function barChartSvg(byCategory) {
     ${parts}
   </svg>`;
 }
+// رسم اتجاه تقييم الأداء الشهري (0-5 ثابت، مو ديناميكي مثل المبيعات، لأن
+// السلّم نفسه ثابت بكل الأشهر ويسهّل مقارنة موظف بغيره).
+function scoreTrendSvg(evaluations) {
+  const W = 640, H = 200, padL = 8, padR = 8, padT = 28, padB = 24;
+  const values = evaluations.map((e) => Number(e.overall_score) || 0);
+  const n = values.length || 1;
+  const max = 5;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const x = (i) => padL + (n <= 1 ? plotW / 2 : (i / (n - 1)) * plotW);
+  const y = (v) => padT + plotH - (v / max) * plotH;
+  const points = values.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+  const gridLines = [0, 0.5, 1].map((f) => {
+    const gy = padT + plotH * (1 - f);
+    return `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${W - padR}" y2="${gy.toFixed(1)}" stroke="#e1e0d9" stroke-width="1"/>`;
+  }).join('');
+  const lastI = n - 1;
+  const lastX = x(lastI), lastY = y(values[lastI] || 0);
+  const hoverDots = values.map((v, i) =>
+    `<circle cx="${x(i).toFixed(1)}" cy="${y(v).toFixed(1)}" r="9" fill="transparent"><title>${escapeHtml(String(evaluations[i].eval_month).slice(0, 7))}: ${v.toFixed(2)}</title></circle>`
+  ).join('');
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="اتجاه تقييم الأداء الشهري">
+    ${gridLines}
+    <line x1="${padL}" y1="${(padT + plotH).toFixed(1)}" x2="${W - padR}" y2="${(padT + plotH).toFixed(1)}" stroke="#c3c2b7" stroke-width="1"/>
+    <polyline points="${points}" fill="none" stroke="#2a78d6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="${lastX.toFixed(1)}" cy="${lastY.toFixed(1)}" r="4" fill="#2a78d6"/>
+    <text x="${lastX.toFixed(1)}" y="${(lastY - 12).toFixed(1)}" font-size="11" fill="#0b0b0b" text-anchor="middle">${(values[lastI] || 0).toFixed(2)}</text>
+    ${hoverDots}
+  </svg>`;
+}
+
+// رسم تفصيلي لمعايير آخر تقييم — نفس المبدأ، سلّم ثابت 0-5
+function criteriaBarSvg(latestEval) {
+  const bars = EVAL_CRITERIA.map((c) => ({ dim: c.label, value: Number(latestEval[c.key + '_score']) || 0 }));
+  const COLORS = ['#2a78d6', '#eb6834', '#1baf7a', '#a06cd5', '#d6a92a'];
+  const W = 640, H = 200, padL = 8, padR = 8, padT = 28, padB = 36;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const n = bars.length;
+  const gap = 16;
+  const barW = (plotW - gap * (n - 1)) / n;
+  const max = 5;
+  const parts = bars.map((b, i) => {
+    const bh = (b.value / max) * plotH;
+    const bx = padL + i * (barW + gap);
+    const by = padT + plotH - bh;
+    const color = COLORS[i % COLORS.length];
+    return `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(bh, 1).toFixed(1)}" rx="4" fill="${color}"><title>${escapeHtml(b.dim)}: ${b.value}</title></rect>
+      <text x="${(bx + barW / 2).toFixed(1)}" y="${(by - 8).toFixed(1)}" font-size="11" fill="#0b0b0b" text-anchor="middle">${b.value}</text>
+      <text x="${(bx + barW / 2).toFixed(1)}" y="${(padT + plotH + 18).toFixed(1)}" font-size="11" fill="#52514e" text-anchor="middle">${escapeHtml(b.dim)}</text>`;
+  }).join('');
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="تفاصيل معايير آخر تقييم">
+    <line x1="${padL}" y1="${(padT + plotH).toFixed(1)}" x2="${W - padR}" y2="${(padT + plotH).toFixed(1)}" stroke="#c3c2b7" stroke-width="1"/>
+    ${parts}
+  </svg>`;
+}
+
 function pageShell(title, bodyHtml) {
   return `<!DOCTYPE html>
 <html lang="ar" dir="rtl"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -419,7 +564,10 @@ function dashboardPageHtml(user, tenants) {
     <div class="tcard">
       <div class="trow">
         <code>${escapeHtml(t.hostname)}</code>
-        <a href="https://${escapeHtml(t.hostname)}" target="_blank">فتح اللوحة العامة ↗</a>
+        <span>
+          <a href="https://${escapeHtml(t.hostname)}" target="_blank">فتح اللوحة العامة ↗</a>
+          <a href="/tenants/${encodeURIComponent(t.hostname)}/employees">إدارة الموظفين وتقييم الأداء ↗</a>
+        </span>
       </div>
       <div class="sub" style="margin:2px 0 10px">${escapeHtml(t.name)}</div>
       <form class="salef" data-host="${escapeHtml(t.hostname)}" style="display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end;">
@@ -538,6 +686,114 @@ function tenantDashboardHtml(hostname, tenant, kpis, trend, byCategory) {
   </div>
   <footer>هذه بيانات إثبات تقني (PoC). الهوية (${tenant.primary_color} / ${tenant.accent_color}) قُرئت من صف المستأجر في Postgres المرتبط بـ ${escapeHtml(hostname)} فقط. الرسوم البيانية تستخدم لوحة ألوان محايدة مُتحقَّق منها لسهولة الوصول (عمى الألوان + التباين)، وليست ألوان الهوية — لأن الأخيرة فشلت هذا الفحص عند استخدامها كسلاسل بيانات.</footer>
 </body></html>`;
+}
+
+function employeesPageHtml(hostname, tenant, employees, latestMap) {
+  const rows = employees.map((emp) => {
+    const latest = latestMap.get(emp.id);
+    const badge = latest
+      ? `<b>${Number(latest.overall_score).toFixed(2)}</b> <span class="sub">(${escapeHtml(scoreLabel(Number(latest.overall_score)))} · ${escapeHtml(String(latest.eval_month).slice(0, 7))})</span>`
+      : '<span class="sub">لا يوجد تقييم بعد</span>';
+    return `<div class="tcard">
+      <div class="trow">
+        <strong>${escapeHtml(emp.full_name)}</strong>
+        <a href="/tenants/${encodeURIComponent(hostname)}/employees/${emp.id}">فتح الملف ↗</a>
+      </div>
+      <div class="sub">${escapeHtml(emp.position || '')}${emp.department ? ' · ' + escapeHtml(emp.department) : ''}</div>
+      <div style="margin-top:6px">${badge}</div>
+    </div>`;
+  }).join('') || '<p class="sub">ما فيه موظفين مسجَّلين بعد.</p>';
+  return pageShell(`موظفو ${tenant.name}`, `
+  <div class="card">
+    <h1>موظفو ${escapeHtml(tenant.name)}</h1>
+    <p class="sub">أضيفي موظفاً جديداً وقيّمي أداءه شهرياً حسب 5 معايير: ${EVAL_CRITERIA.map((c) => escapeHtml(c.label)).join('، ')}.</p>
+    ${rows}
+    <form id="addEmp" style="margin-top:14px; border-top:1px solid rgba(11,11,11,.08); padding-top:18px;">
+      <label>الاسم الكامل</label><input id="fullName" required>
+      <label>المسمى الوظيفي</label><input id="position">
+      <label>القسم</label><input id="department">
+      <button type="submit">إضافة موظف</button>
+    </form>
+    <div class="msg" id="msg"></div>
+    <div class="foot"><a href="/dashboard">رجوع للوحتي</a></div>
+  </div>
+  <style>.tcard{border:1px solid rgba(11,11,11,.08); border-radius:10px; padding:14px; margin-bottom:12px;} .trow{display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;} .trow a{font-size:12px; color:#286140;}</style>
+  <script>
+    document.getElementById('addEmp').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const body = {
+        full_name: document.getElementById('fullName').value,
+        position: document.getElementById('position').value,
+        department: document.getElementById('department').value,
+      };
+      const msg = document.getElementById('msg');
+      const r = await fetch('/api/tenants/${hostname}/employees', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const data = await r.json();
+      if (r.ok) { msg.className = 'msg ok'; msg.textContent = 'تمت الإضافة'; setTimeout(() => location.reload(), 700); }
+      else { msg.className = 'msg err'; msg.textContent = data.error || 'صار خطأ'; }
+    });
+  </script>`);
+}
+
+function employeeDetailPageHtml(hostname, tenant, employee, evaluations) {
+  const latest = evaluations[evaluations.length - 1] || null;
+  const historyRows = evaluations.slice().reverse().map((e) => `
+    <tr>
+      <td>${escapeHtml(String(e.eval_month).slice(0, 7))}</td>
+      <td>${Number(e.overall_score).toFixed(2)} — ${escapeHtml(scoreLabel(Number(e.overall_score)))}</td>
+      <td>${escapeHtml(e.comments || '')}</td>
+    </tr>`).join('') || '<tr><td colspan="3" class="sub">لا يوجد تقييمات بعد</td></tr>';
+  const currentMonth = new Date().toISOString().slice(0, 7);
+  const scoreInputs = EVAL_CRITERIA.map((c) => `
+    <label>${escapeHtml(c.label)} (1-5)</label>
+    <input type="number" min="1" max="5" step="1" class="score" data-key="${c.key}" required>`).join('');
+  return pageShell(`${employee.full_name} · تقييم الأداء`, `
+  <div class="card">
+    <h1>${escapeHtml(employee.full_name)}</h1>
+    <p class="sub">${escapeHtml(employee.position || '')}${employee.department ? ' · ' + escapeHtml(employee.department) : ''} — ${escapeHtml(tenant.name)}</p>
+    ${latest ? `<div style="margin:10px 0"><b style="font-size:20px">${Number(latest.overall_score).toFixed(2)}</b> <span class="sub">آخر تقييم (${escapeHtml(scoreLabel(Number(latest.overall_score)))} · ${escapeHtml(String(latest.eval_month).slice(0, 7))})</span></div>` : ''}
+    <div class="foot" style="text-align:start;margin-top:0"><a href="/tenants/${encodeURIComponent(hostname)}/employees">رجوع لقائمة الموظفين</a></div>
+  </div>
+  ${evaluations.length > 0 ? `
+  <div class="card">
+    <h2>اتجاه الأداء الشهري</h2>
+    <p class="sub">المتوسط الإجمالي (من 5) عبر الأشهر</p>
+    ${scoreTrendSvg(evaluations)}
+  </div>
+  <div class="card">
+    <h2>تفاصيل آخر تقييم حسب المعيار</h2>
+    ${criteriaBarSvg(latest)}
+  </div>` : ''}
+  <div class="card">
+    <h2>سجلّ التقييمات</h2>
+    <table>
+      <thead><tr><th>الشهر</th><th>التقييم الإجمالي</th><th>ملاحظات</th></tr></thead>
+      <tbody>${historyRows}</tbody>
+    </table>
+  </div>
+  <div class="card">
+    <h2>تقييم شهر جديد</h2>
+    <p class="sub">إرسال تقييم لنفس الشهر مرة ثانية يحدّث القيم السابقة بدل تكرارها.</p>
+    <form id="evalForm">
+      <label>الشهر</label><input type="month" id="month" value="${currentMonth}" required>
+      ${scoreInputs}
+      <label>ملاحظات</label><input id="comments" placeholder="اختياري">
+      <button type="submit">حفظ التقييم</button>
+    </form>
+    <div class="msg" id="msg"></div>
+  </div>
+  <script>
+    document.getElementById('evalForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const body = { month: document.getElementById('month').value, comments: document.getElementById('comments').value };
+      document.querySelectorAll('.score').forEach((el) => { body[el.dataset.key] = Number(el.value); });
+      const msg = document.getElementById('msg');
+      const r = await fetch('/api/tenants/${hostname}/employees/${employee.id}/evaluations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const data = await r.json();
+      if (r.ok) { msg.className = 'msg ok'; msg.textContent = 'تم حفظ التقييم — التقييم الإجمالي: ' + data.overall_score; setTimeout(() => location.reload(), 900); }
+      else { msg.className = 'msg err'; msg.textContent = data.error || 'صار خطأ'; }
+    });
+  </script>`);
 }
 
 function notProvisionedHtml(hostname) {
@@ -682,6 +938,57 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 201, { ok: true });
     }
 
+    // ---- API: إضافة موظف لمستأجر (يتطلب ملكية المستأجر) ----
+    const employeesCreateMatch = url.pathname.match(/^\/api\/tenants\/([a-z0-9.-]+)\/employees$/);
+    if (employeesCreateMatch && req.method === 'POST') {
+      const session = getSessionFromReq(req);
+      if (!session) return sendJson(res, 401, { error: 'سجّلي دخولك أولاً' });
+      const targetHost = employeesCreateMatch[1];
+      const tenant = await findTenantByHost(targetHost);
+      if (!tenant) return sendJson(res, 404, { error: 'المستأجر غير موجود' });
+      if (tenant.owner_user_id !== session.uid) return sendJson(res, 403, { error: 'هذا المستأجر ما هو حسابك' });
+      const data = await readJsonBody(req).catch(() => null);
+      if (!data) return sendJson(res, 400, { error: 'JSON غير صالح' });
+      const fullName = String(data.full_name || '').trim().slice(0, 120);
+      if (!fullName) return sendJson(res, 400, { error: 'اسم الموظف مطلوب' });
+      const position = String(data.position || '').trim().slice(0, 120);
+      const department = String(data.department || '').trim().slice(0, 120);
+      const r = await pool.query(
+        `INSERT INTO employees (tenant_hostname, full_name, position, department) VALUES ($1,$2,$3,$4) RETURNING id`,
+        [targetHost, fullName, position, department]
+      );
+      return sendJson(res, 201, { ok: true, id: r.rows[0].id });
+    }
+
+    // ---- API: حفظ تقييم شهري لموظف (إنشاء أو تحديث نفس الشهر) ----
+    const evalMatch = url.pathname.match(/^\/api\/tenants\/([a-z0-9.-]+)\/employees\/(\d+)\/evaluations$/);
+    if (evalMatch && req.method === 'POST') {
+      const session = getSessionFromReq(req);
+      if (!session) return sendJson(res, 401, { error: 'سجّلي دخولك أولاً' });
+      const targetHost = evalMatch[1];
+      const employeeId = Number(evalMatch[2]);
+      const tenant = await findTenantByHost(targetHost);
+      if (!tenant) return sendJson(res, 404, { error: 'المستأجر غير موجود' });
+      if (tenant.owner_user_id !== session.uid) return sendJson(res, 403, { error: 'هذا المستأجر ما هو حسابك' });
+      const employee = await findEmployee(targetHost, employeeId);
+      if (!employee) return sendJson(res, 404, { error: 'الموظف غير موجود' });
+      const data = await readJsonBody(req).catch(() => null);
+      if (!data) return sendJson(res, 400, { error: 'JSON غير صالح' });
+      const month = /^\d{4}-\d{2}$/.test(data.month) ? data.month : new Date().toISOString().slice(0, 7);
+      const evalMonth = `${month}-01`;
+      const scores = {};
+      for (const c of EVAL_CRITERIA) {
+        const v = Number(data[c.key]);
+        if (!Number.isInteger(v) || v < 1 || v > 5) {
+          return sendJson(res, 400, { error: `قيمة "${c.label}" لازم تكون رقم صحيح من 1 إلى 5` });
+        }
+        scores[c.key] = v;
+      }
+      const comments = String(data.comments || '').slice(0, 2000);
+      const overall = await upsertEvaluation(employeeId, targetHost, evalMonth, scores, comments, session.email);
+      return sendJson(res, 201, { ok: true, overall_score: overall });
+    }
+
     // ---- صفحات التطبيق (على النطاق الجذر فقط) ----
     if (isAppHost && url.pathname === '/register' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -697,6 +1004,45 @@ const server = http.createServer(async (req, res) => {
       const r = await pool.query('SELECT hostname, name FROM tenants WHERE owner_user_id = $1 ORDER BY created_at', [session.uid]);
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(dashboardPageHtml({ email: session.email }, r.rows));
+    }
+
+    // ---- صفحة موظفي مستأجر (تقييم الأداء الشهري، يتطلب ملكية المستأجر) ----
+    const employeesPageMatch = url.pathname.match(/^\/tenants\/([a-z0-9.-]+)\/employees$/);
+    if (isAppHost && employeesPageMatch && req.method === 'GET') {
+      const session = getSessionFromReq(req);
+      if (!session) { res.writeHead(302, { Location: '/login' }); return res.end(); }
+      const targetHost = employeesPageMatch[1];
+      const tenant = await findTenantByHost(targetHost);
+      if (!tenant || tenant.owner_user_id !== session.uid) {
+        res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(notProvisionedHtml(targetHost));
+      }
+      const employees = await listEmployees(targetHost);
+      const latestMap = await latestEvaluationsByTenant(targetHost);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(employeesPageHtml(targetHost, tenant, employees, latestMap));
+    }
+
+    // ---- صفحة ملف موظف: سجلّ التقييمات + نموذج تقييم شهري جديد ----
+    const employeeDetailMatch = url.pathname.match(/^\/tenants\/([a-z0-9.-]+)\/employees\/(\d+)$/);
+    if (isAppHost && employeeDetailMatch && req.method === 'GET') {
+      const session = getSessionFromReq(req);
+      if (!session) { res.writeHead(302, { Location: '/login' }); return res.end(); }
+      const targetHost = employeeDetailMatch[1];
+      const employeeId = Number(employeeDetailMatch[2]);
+      const tenant = await findTenantByHost(targetHost);
+      if (!tenant || tenant.owner_user_id !== session.uid) {
+        res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(notProvisionedHtml(targetHost));
+      }
+      const employee = await findEmployee(targetHost, employeeId);
+      if (!employee) {
+        res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(notProvisionedHtml(targetHost));
+      }
+      const evaluations = await listEvaluations(employeeId);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(employeeDetailPageHtml(targetHost, tenant, employee, evaluations));
     }
 
     // ---- التوجيه الرئيسي حسب اسم النطاق ----
